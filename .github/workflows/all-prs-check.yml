@@ -1,0 +1,102 @@
+name: All PRs cross-platform check
+
+# Temporary check of the published pull requests together. Not meant to be merged.
+on:
+  push:
+    branches: [ci/all-prs-check]
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  all-prs:
+    name: all PRs, ${{ matrix.os }}, ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check installed dependencies
+        run: python -m pip check
+      - name: Install and check FFmpeg, ffprobe and the encoders
+        id: media
+        run: python .github/ci/media_tools.py
+      - name: Import all cogs
+        run: python -c "import bot, cogs.admin, cogs.media, cogs.sauce, cogs.song"
+      - name: Full test suite
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        run: python .github/ci/run_tests.py
+      - name: Process, signal and proxy tests, 5 more times
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        run: python .github/ci/run_tests.py --repeat 5 test_owned_process test_proxy_shutdown
+      - name: Stop the bot with real yt-dlp and ffmpeg running
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        run: python .github/ci/stop_check.py
+
+  one-tree:
+    name: ${{ matrix.tree.name }}, ${{ matrix.os }}, ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        tree:
+          - name: PR 4 alone
+            ref: 9d53f1ed9eeff420cbef368d6b2e4e683a19059e
+        include:
+          # For comparison, in case a failure is not caused by the pull requests.
+          - os: ubuntu-latest
+            python: "3.14"
+            tree: { name: upstream alone, ref: 41260297bbf9bcebe4eb93c70070b7b7e1a299e2 }
+          - os: macos-latest
+            python: "3.14"
+            tree: { name: upstream alone, ref: 41260297bbf9bcebe4eb93c70070b7b7e1a299e2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: ci
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.tree.ref }}
+          path: tree
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # Upstream's own requirements cannot be installed on 3.11 and 3.12 without PR 1.
+      # The combined file differs from it only in that line.
+      - name: Install dependencies
+        run: python -m pip install -r ci/requirements.txt
+      - name: Install and check FFmpeg, ffprobe and the encoders
+        id: media
+        working-directory: tree
+        run: python ../ci/.github/ci/media_tools.py
+      - name: Full test suite
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        working-directory: tree
+        run: python ../ci/.github/ci/run_tests.py
+      - name: Process, signal and proxy tests, 5 more times
+        if: ${{ !cancelled() && steps.media.outcome == 'success' && matrix.tree.name == 'PR 4 alone' }}
+        working-directory: tree
+        run: python ../ci/.github/ci/run_tests.py --repeat 5 test_owned_process test_proxy_shutdown
+      - name: Stop the bot with real yt-dlp and ffmpeg running
+        if: ${{ !cancelled() && steps.media.outcome == 'success' && matrix.tree.name == 'PR 4 alone' }}
+        working-directory: tree
+        run: python ../ci/.github/ci/stop_check.py
