@@ -63,6 +63,7 @@ def run_bot(kind, how, folder):
     gallery_dl.extractor.find = lambda url: None  # straight to yt-dlp
     report = {}
     requests = []
+    website = []
     spawn = asyncio.create_subprocess_exec
 
     async def with_known_post(*cmd, **options):
@@ -98,6 +99,7 @@ def run_bot(kind, how, folder):
 
     async def start(self, *args, **kwargs):
         server = await asyncio.start_server(site, "127.0.0.1", 0)
+        website.append(server)
         path, ending = ("live.m3u8", "/segment.ts") if kind == "m3u8" else ("video.mp4", "/video.mp4")
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/{path}"
         post = dict(id="1", title="t", ext="mp4", extractor="x", extractor_key="X", webpage_url="https://x.com/")
@@ -141,6 +143,7 @@ def run_bot(kind, how, folder):
     async def recorded_close(self):
         proxy = self.egress_proxy
         await close(self)
+        website[0].close()  # ours, so it must not count as left open by the bot
         report["closed"] = True
         if proxy is not None:
             report["proxy left"] = len(proxy._connections)
@@ -212,7 +215,10 @@ def check(kind, how):
     folder = Path(tempfile.mkdtemp(prefix="caim_stop_"))
     log = open(folder.with_suffix(".log"), "w+", encoding="utf-8", errors="replace")
     script = str(Path(__file__).resolve())
-    cmd = [sys.executable, "-W", "always::ResourceWarning", script, "--bot", kind, how, str(folder)]
+    # Reports what the bot leaves open and where that was opened. On Linux, discord.py itself
+    # leaves /proc/self/cgroup open in is_docker().
+    warnings = ["-X", "tracemalloc=12", "-W", "always::ResourceWarning", "-W", "ignore::ResourceWarning:discord.utils"]
+    cmd = [sys.executable, *warnings, script, "--bot", kind, how, str(folder)]
     bot = Started(cmd, log)
 
     def wait(for_what, seconds):
