@@ -283,6 +283,15 @@ async def _pipe_stream(
             pass
 
 
+def _abort(writer: asyncio.StreamWriter) -> None:
+    """Closes a connection at once. Its close() would wait until all data is sent."""
+    transport = writer.transport
+    # If it is closing and has nothing left to send, it ends by itself. On Linux and macOS,
+    # abort() fails if that data was sent just before.
+    if not transport.is_closing() or transport.get_write_buffer_size():
+        transport.abort()
+
+
 async def _send_proxy_error(
     writer: asyncio.StreamWriter, status_line: str
 ) -> None:
@@ -344,7 +353,7 @@ class LocalSSRFProxy:
             while self._connections:
                 for task, writers in self._connections.items():
                     for writer in writers:
-                        writer.transport.abort()  # close() would wait until all data is sent
+                        _abort(writer)
                     task.cancel()
                 # Repeated because Python 3.11 can miss a cancellation just as a connection opens
                 await asyncio.wait(self._connections, timeout=1)

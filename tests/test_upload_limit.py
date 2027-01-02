@@ -74,6 +74,8 @@ class UploadTestCase(unittest.IsolatedAsyncioTestCase):
         slash_command: bool = False,
         delete_link_during: int | None = None,
         button_edit_fails: bool = False,
+        link_edit_error: Exception | None = None,
+        asked_by: int | None = None,
     ) -> str:
         """Handles a link to files of the given sizes.
 
@@ -116,7 +118,8 @@ class UploadTestCase(unittest.IsolatedAsyncioTestCase):
             limit = DISCORD_LIMITS[boost_level]
             if any(size > limit for size in sizes) or rejects(sizes):
                 response = SimpleNamespace(status=error_status, reason="Rejected")
-                raise discord.HTTPException(response, "Rejected")
+                error = discord.Forbidden if error_status == 403 else discord.HTTPException
+                raise error(response, "Rejected")
             msg_id = 7001 + len(self.messages)
             self.messages[msg_id] = sent
             self.embeds_suppressed.append(suppress_embeds)
@@ -157,7 +160,8 @@ class UploadTestCase(unittest.IsolatedAsyncioTestCase):
                 id=6001, channel=message.channel, edit=edit, delete=delete_status
             )
 
-        message = MagicMock(spec=discord.Message)
+        message = self.message = MagicMock(spec=discord.Message)
+        message.edit.side_effect = link_edit_error
         message.id = 5001
         message.author = SimpleNamespace(id=1001, bot=False, display_name="Alice")
         message.channel = MagicMock(send=send, get_partial_message=partial_message)
@@ -183,9 +187,10 @@ class UploadTestCase(unittest.IsolatedAsyncioTestCase):
         ):
             return await self.cog.handle_url(
                 message,
-                "https://example.com/post/1",
+                "https://1.1.1.1/post/1",  # an address, so that no test looks up a name
                 spoiler,
                 synthetic_source=slash_command,
+                delete_user_id=asked_by,
             )
 
     async def delete_link(self):
@@ -280,6 +285,37 @@ class TestRejectedUploads(UploadTestCase):
             )
         self.assertEqual((status, self.posted), ("partial", files[:1]))
         self.assert_reply("partial", posted=1, total=2, reason="then something went wrong")
+
+    async def test_other_errors_are_not_called_too_large(self):
+        for error_status, expected in ((403, "forbidden"), (400, "failed"), (500, "failed")):
+            with self.subTest(error_status=error_status), self.assertLogs("caim", level="INFO"):
+                status = await self.post(
+                    2, ("1.gif", MIB), rejects=lambda sizes: True, error_status=error_status
+                )
+                self.assertEqual((status, len(self.attempts)), (expected, 1))
+                if expected == "failed":
+                    self.assert_reply("fail")
+                else:
+                    self.message.add_reaction.assert_awaited_with("\N{NO ENTRY SIGN}")
+
+    async def test_a_finished_post_leaves_no_second_preview_and_no_status_text(self):
+        gone = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+        for caption in ("above", "below"):
+            for files, expected in (
+                ([("1.gif", 16 * MIB)], "ok"),
+                ([("1.gif", 16 * MIB), ("2.gif", 30 * MIB)], "partial"),
+            ):
+                with self.subTest(caption=caption, expected=expected):
+                    status = await self.post(
+                        0, *files, caption=caption, link_edit_error=gone, asked_by=1002
+                    )
+                    self.assertEqual(status, expected)
+                    self.message.edit.assert_awaited_once_with(suppress=True)
+                    self.assertTrue(self.replies)
+                    self.assertEqual(self.status_shown, expected == "partial")
+                    # The person who used "Embed Media" can delete it, not the author of the link
+                    (view,) = self.views.values()
+                    self.assertEqual(view.author_id, 1002)
 
     def test_slash_command_does_not_call_a_partial_post_done(self):
         for mode in ("happy", "blunt"):

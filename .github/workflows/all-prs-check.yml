@@ -1,6 +1,15 @@
 name: All PRs cross-platform check
 
-# Temporary check of the published pull requests together. Not meant to be merged.
+# Temporary check of the pull requests with their revised patches. Not meant to be merged.
+# PREPARED ONLY: has not run, and nothing of it has been pushed.
+#
+# The branch ci/all-prs-check must hold the twelve PRs merged with the revised patches and the guild settings patches, plus:
+#   .github/workflows/all-prs-check.yml   this file
+#   .github/ci/media_tools.py, run_tests.py, stop_check.py   unchanged from the earlier run
+#   .github/ci/denied_folder.py, .github/ci/guarded.py, .github/ci/netdeny/sitecustomize.py, .github/ci/patches/   new
+#
+# The network guard covers one step only: the full test suite of the job all-prs, and there only Python code. The repeated tests, the stop
+# check and the whole job one-tree run without it.
 on:
   push:
     branches: [ci/all-prs-check]
@@ -16,6 +25,8 @@ jobs:
     name: all PRs, ${{ matrix.os }}, ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      OUTBOUND_LOG: outbound-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}-${{ matrix.python }}.log
     strategy:
       fail-fast: false
       matrix:
@@ -37,12 +48,21 @@ jobs:
         run: python .github/ci/media_tools.py
       - name: Import all cogs
         run: python -c "import bot, cogs.admin, cogs.media, cogs.sauce, cogs.song"
-      - name: Full test suite
+      - name: Full test suite, without a network
         if: ${{ !cancelled() && steps.media.outcome == 'success' }}
-        run: python .github/ci/run_tests.py
-      - name: Process, signal and proxy tests, 5 more times
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.github/ci/netdeny
+          NETDENY_LOG: ${{ runner.temp }}/${{ env.OUTBOUND_LOG }}
+        run: python .github/ci/guarded.py .github/ci/run_tests.py
+      - name: No test tried to reach another computer
         if: ${{ !cancelled() && steps.media.outcome == 'success' }}
-        run: python .github/ci/run_tests.py --repeat 5 test_owned_process test_proxy_shutdown
+        run: python -c "import pathlib, sys; f = pathlib.Path(sys.argv[1]); sys.exit((f.read_text() or 0) if f.exists() else 'no log, the guard did not run')" "${{ runner.temp }}/${{ env.OUTBOUND_LOG }}"
+      - name: Process, signal, proxy, cancellation and settings tests, 5 more times
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        run: python .github/ci/run_tests.py --repeat 5 test_owned_process test_process_gaps test_proxy_shutdown test_cancelled_posts test_atomic_config test_guild_settings
+      - name: Save a setting while the folder refuses new files
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: python .github/ci/denied_folder.py
       - name: Stop the bot with real yt-dlp and ffmpeg running
         if: ${{ !cancelled() && steps.media.outcome == 'success' }}
         run: python .github/ci/stop_check.py
@@ -54,19 +74,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
         tree:
           - name: PR 4 alone
             ref: 9d53f1ed9eeff420cbef368d6b2e4e683a19059e
-        include:
-          # For comparison, in case a failure is not caused by the pull requests.
-          - os: ubuntu-latest
-            python: "3.14"
-            tree: { name: upstream alone, ref: 41260297bbf9bcebe4eb93c70070b7b7e1a299e2 }
-          - os: macos-latest
-            python: "3.14"
-            tree: { name: upstream alone, ref: 41260297bbf9bcebe4eb93c70070b7b7e1a299e2 }
+            patches: PR4-*.patch
+            repeat: test_owned_process test_process_gaps test_proxy_shutdown test_cancelled_posts
+          - name: PR 6 alone
+            ref: 1c5aae79570a7a7c6e2d693fe9029de98d3a1e17
+            patches: PR6-*.patch
+            repeat: test_atomic_config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,13 +95,20 @@ jobs:
           persist-credentials: false
           ref: ${{ matrix.tree.ref }}
           path: tree
+      # The revised commits are not published, so the published PR gets the patches here.
+      - name: Apply the revised patches
+        working-directory: tree
+        shell: bash
+        run: git apply --verbose ../ci/.github/ci/patches/${{ matrix.tree.patches }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      # Upstream's own requirements cannot be installed on 3.11 and 3.12 without PR 1.
-      # The combined file differs from it only in that line.
-      - name: Install dependencies
-        run: python -m pip install -r ci/requirements.txt
+      # Not the PR's own list: on 3.11 and 3.12 that one can't be installed without PR 1.
+      - name: Install the dependency list of all PRs together, and show how it differs
+        shell: bash
+        run: |
+          python -m pip install -r ci/requirements.txt
+          diff tree/requirements.txt ci/requirements.txt || true
       - name: Install and check FFmpeg, ffprobe and the encoders
         id: media
         working-directory: tree
@@ -91,11 +116,15 @@ jobs:
       - name: Full test suite
         if: ${{ !cancelled() && steps.media.outcome == 'success' }}
         working-directory: tree
-        run: python ../ci/.github/ci/run_tests.py
-      - name: Process, signal and proxy tests, 5 more times
-        if: ${{ !cancelled() && steps.media.outcome == 'success' && matrix.tree.name == 'PR 4 alone' }}
+        run: python -m unittest discover -s tests -v
+      - name: The changed tests, 5 more times
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
         working-directory: tree
-        run: python ../ci/.github/ci/run_tests.py --repeat 5 test_owned_process test_proxy_shutdown
+        run: python ../ci/.github/ci/run_tests.py --repeat 5 ${{ matrix.tree.repeat }}
+      - name: Save a setting while the folder refuses new files
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.tree.name == 'PR 6 alone' }}
+        working-directory: tree
+        run: python ../ci/.github/ci/denied_folder.py
       - name: Stop the bot with real yt-dlp and ffmpeg running
         if: ${{ !cancelled() && steps.media.outcome == 'success' && matrix.tree.name == 'PR 4 alone' }}
         working-directory: tree

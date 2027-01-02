@@ -1,0 +1,155 @@
+diff --git a/media/network.py b/media/network.py
+index 5ec9a71..5382503 100644
+--- a/media/network.py
++++ b/media/network.py
+@@ -283,6 +283,15 @@ async def _pipe_stream(
+             pass
+ 
+ 
++def _abort(writer: asyncio.StreamWriter) -> None:
++    """Closes a connection at once. Its close() would wait until all data is sent."""
++    transport = writer.transport
++    # If it is closing and has nothing left to send, it ends by itself. On Linux and macOS,
++    # abort() fails if that data was sent just before.
++    if not transport.is_closing() or transport.get_write_buffer_size():
++        transport.abort()
++
++
+ async def _send_proxy_error(
+     writer: asyncio.StreamWriter, status_line: str
+ ) -> None:
+@@ -344,7 +353,7 @@ class LocalSSRFProxy:
+             while self._connections:
+                 for task, writers in self._connections.items():
+                     for writer in writers:
+-                        writer.transport.abort()  # close() would wait until all data is sent
++                        _abort(writer)
+                     task.cancel()
+                 # Repeated because Python 3.11 can miss a cancellation just as a connection opens
+                 await asyncio.wait(self._connections, timeout=1)
+diff --git a/tests/test_proxy_shutdown.py b/tests/test_proxy_shutdown.py
+index 6e4ef3a..0e3a664 100644
+--- a/tests/test_proxy_shutdown.py
++++ b/tests/test_proxy_shutdown.py
+@@ -1,6 +1,10 @@
+ import asyncio
++import contextlib
++import os
++import socket
+ import unittest
+-from unittest.mock import patch
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ from media import network
+ 
+@@ -34,7 +38,7 @@ class ProxyShutdownTests(unittest.IsolatedAsyncioTestCase):
+ 
+     async def asyncTearDown(self):
+         for writer in self.writers:
+-            writer.transport.abort()
++            network._abort(writer)
+         self.server.close()
+         await asyncio.sleep(0.05)  # the sockets close
+ 
+@@ -125,6 +129,100 @@ class ProxyShutdownTests(unittest.IsolatedAsyncioTestCase):
+             await self.proxy.start()
+         await self.proxy.close()
+ 
++    async def test_unexpected_errors_are_not_hidden(self):
++        await self.get("download")
++        [writers] = self.proxy._connections.values()
++        transport = MagicMock(**{"is_closing.return_value": False})
++        transport.abort.side_effect = AttributeError("something else")
++        for broken in (SimpleNamespace(transport=None), SimpleNamespace(transport=transport)):
++            writers.insert(0, broken)
++            with self.assertRaises(AttributeError):
++                await self.proxy.close()
++            writers.remove(broken)
++        await self.proxy.close()
++        self.assertEqual(proxy_tasks(), [])
++
++
++class LastDataTests(unittest.TestCase):
++    """The website has sent everything and left. The last data waits in the proxy for a slow downloader."""
++
++    LOOPS = [asyncio.SelectorEventLoop]  # the one of Linux and macOS
++    if os.name == "nt":
++        LOOPS.append(asyncio.ProactorEventLoop)
++
++    def test_close_while_the_last_data_is_waiting(self):
++        self.run_with_each_connection(self.close_while_waiting)
++
++    def test_close_right_after_the_last_data_was_sent(self):
++        self.run_with_each_connection(self.close_right_after)
++
++    def run_with_each_connection(self, check):
++        for loop in self.LOOPS:
++            for request in ("GET http://site.test:{}/ HTTP/1.1", "CONNECT site.test:{} HTTP/1.1"):
++                with (
++                    self.subTest(request.split()[0], loop=loop.__name__),
++                    asyncio.Runner(loop_factory=loop) as runner,
++                ):
++                    runner.run(self.close_with_last_data(request, check))
++
++    async def close_with_last_data(self, request, check):
++        loop = asyncio.get_running_loop()
++        connected = loop.create_future()
++        # Ends whatever was set up before a failure, the last one first.
++        async with contextlib.AsyncExitStack() as cleanup, asyncio.timeout(10):
++            cleanup.push_async_callback(asyncio.sleep, 0.05)  # the sockets close
++
++            def accept(reader, writer):
++                cleanup.callback(network._abort, writer)
++                connected.set_result(writer)
++
++            site = await asyncio.start_server(accept, "127.0.0.1", 0)
++            cleanup.callback(site.close)
++            proxy = network.LocalSSRFProxy(port=0)
++            cleanup.push_async_callback(proxy.close)
++            await proxy.start()
++            downloader = cleanup.enter_context(socket.socket())
++            # Small buffers, so that data soon waits in the proxy.
++            downloader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
++            proxy._server.sockets[0].setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
++            downloader.connect(("127.0.0.1", proxy.port))
++            downloader.setblocking(False)
++            port = site.sockets[0].getsockname()[1]
++            with patch.object(
++                network, "_resolve_public_target", AsyncMock(return_value="127.0.0.1")
++            ):
++                await loop.sock_sendall(downloader, f"{request.format(port)}\r\n\r\n".encode())
++                website = await connected
++
++            [(client, *_)] = proxy._connections.values()
++            while not client.transport.get_write_buffer_size():
++                website.write(BODY[:8000])
++                await asyncio.sleep(0.001)
++            website.close()
++            while not client.is_closing():
++                await asyncio.sleep(0.001)
++            self.assertGreater(client.transport.get_write_buffer_size(), 0)
++
++            await check(client, downloader)
++            connection = client.get_extra_info("socket")
++            self.assertTrue(proxy._connections, "close() came too late for this test")
++            async with asyncio.timeout(3):
++                await proxy.close()
++                while connection.fileno() != -1:
++                    await asyncio.sleep(0.01)
++            self.assertEqual(proxy_tasks(), [])
++
++    async def close_while_waiting(self, client, downloader):
++        """The downloader reads nothing, so without an abort this would never end."""
++
++    async def close_right_after(self, client, downloader):
++        ended = asyncio.ensure_future(client.wait_closed())
++        while not ended.done():
++            with contextlib.suppress(BlockingIOError):
++                downloader.recv(65536)
++            await asyncio.sleep(0)
++        ended.result()
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

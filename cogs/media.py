@@ -2099,9 +2099,15 @@ class MediaCog(commands.Cog):
                         return f
 
                 t2 = time.monotonic()
+                # With return_exceptions, all of them have ended before the folder is deleted
                 compressed = await asyncio.gather(
-                    *(_optimize_one(f) for f in files)
+                    *(_optimize_one(f) for f in files), return_exceptions=True
                 )
+                errors = [r for r in compressed if isinstance(r, BaseException)]
+                if errors:
+                    # A cancellation goes first, as a cancelled post must not report a failure
+                    cancelled = (e for e in errors if isinstance(e, asyncio.CancelledError))
+                    raise next(cancelled, errors[0])
                 processed_files = [
                     p for p in compressed if p.stat().st_size <= max_file_bytes
                 ]

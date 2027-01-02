@@ -1,4 +1,5 @@
 import importlib
+import logging
 import random
 import sys
 import time
@@ -13,6 +14,7 @@ from media.dialogue import DIALOGUE_POOLS
 from media.state import (
     COOKIES_FILE,
     LOG_FILE,
+    UnknownSettingError,
     get_guild_autoembed_policy,
     get_guild_caption_position,
     list_cookie_domains,
@@ -24,6 +26,8 @@ from media.state import (
     set_guild_autoembed_policy,
     set_guild_caption_position,
 )
+
+logger = logging.getLogger("caim.admin")
 
 DEFAULT_ACTIVITY = discord.Activity(
     type=discord.ActivityType.watching, name="for links | /help"
@@ -652,7 +656,7 @@ class AdminCog(commands.Cog):
             )
             return
 
-        ignored = load_ignored_channels()
+        ignored = load_ignored_channels(for_update=True)
         cid = ctx.channel.id
         if cid in ignored:
             ignored.remove(cid)
@@ -668,6 +672,21 @@ class AdminCog(commands.Cog):
             media_cog.ignored_channels = ignored
 
         await ctx.reply(msg, mention_author=False, ephemeral=True)
+
+    async def _reply_settings_kept(self, ctx: commands.Context, error: Exception) -> None:
+        """Says why /captions or /serverembed changed nothing. File names only go to the log."""
+        logger.error(f"Command {ctx.command} couldn't use the server settings", exc_info=error)
+        if isinstance(error, UnknownSettingError):
+            text = (
+                "I don't know the value that's saved for this server, so I left it as it is. "
+                "Choose one of the command's options to replace it. The details are in my log."
+            )
+        else:
+            text = (
+                "I couldn't read or save the server settings, so I left them as they are. "
+                "The details are in my log."
+            )
+        await ctx.reply(text, mention_author=False, ephemeral=True)
 
     @commands.hybrid_command(
         name="captions",
@@ -693,16 +712,22 @@ class AdminCog(commands.Cog):
             )
             return
 
-        settings = load_guild_settings()
-        current = get_guild_caption_position(settings, ctx.guild.id)
-        new_pos = (
-            position
-            if position is not None
-            else ("above" if current == "below" else "below")
-        )
-        set_guild_caption_position(settings, ctx.guild.id, new_pos)
-
+        needed = (ctx.guild.id, "caption_position") if position is None else None
         media_cog = self.bot.get_cog("MediaCog")
+        live = getattr(media_cog, "guild_settings", None)
+        try:
+            settings = load_guild_settings(for_update=True, needed=needed, live=live)
+            current = get_guild_caption_position(settings, ctx.guild.id)
+            new_pos = (
+                position
+                if position is not None
+                else ("above" if current == "below" else "below")
+            )
+            settings = set_guild_caption_position(settings, ctx.guild.id, new_pos)
+        except (OSError, ValueError) as error:
+            await self._reply_settings_kept(ctx, error)
+            return
+
         if media_cog is not None and hasattr(media_cog, "guild_settings"):
             media_cog.guild_settings = settings
 
@@ -747,7 +772,17 @@ class AdminCog(commands.Cog):
             return
 
         mode = random.choice(("happy", "blunt"))
-        settings = load_guild_settings()
+        needed = (ctx.guild.id, "autoembed_policy") if policy is None else None
+        media_cog = self.bot.get_cog("MediaCog")
+        live = getattr(media_cog, "guild_settings", None)
+        try:
+            settings = load_guild_settings(for_update=True, needed=needed, live=live)
+            if policy is not None:
+                settings = set_guild_autoembed_policy(settings, ctx.guild.id, policy)
+        except (OSError, ValueError) as error:
+            await self._reply_settings_kept(ctx, error)
+            return
+
         if policy is None:
             current = get_guild_autoembed_policy(settings, ctx.guild.id)
             if mode == "happy":
@@ -766,8 +801,6 @@ class AdminCog(commands.Cog):
             await ctx.reply(msg, mention_author=False, ephemeral=True)
             return
 
-        set_guild_autoembed_policy(settings, ctx.guild.id, policy)
-        media_cog = self.bot.get_cog("MediaCog")
         if media_cog is not None and hasattr(media_cog, "guild_settings"):
             media_cog.guild_settings = settings
 
@@ -811,7 +844,7 @@ class AdminCog(commands.Cog):
         reason: Optional[str] = None,
     ):
         """Turns Maintenance Mode on or off and updates Caim's Discord status."""
-        current = load_maintenance_state()
+        current = load_maintenance_state(for_update=True)
 
         if action == "off" or (action is None and reason is None and current["enabled"]):
             save_maintenance_state(False, "")
@@ -1062,8 +1095,14 @@ class AdminCog(commands.Cog):
                 ephemeral=True,
             )
             return
+        text = f"Error: `{error}`"
+        cause = error.original if isinstance(error, commands.HybridCommandError) else error
+        if isinstance(cause, (commands.CommandInvokeError, app_commands.CommandInvokeError)):
+            # An unexpected error can name files and folders, and replies to !commands are public.
+            logger.error(f"Command {ctx.command} failed", exc_info=cause.original)
+            text = "Something went wrong, so I couldn't do that. The details are in my log."
         await ctx.reply(
-            f"Error: `{error}`",
+            text,
             mention_author=False,
             ephemeral=True,
         )

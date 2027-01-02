@@ -1,0 +1,83 @@
+diff --git a/media/state.py b/media/state.py
+index 7810da7..8d3bc6d 100644
+--- a/media/state.py
++++ b/media/state.py
+@@ -119,6 +119,12 @@ def load_maintenance_state(for_update: bool = False) -> dict:
+     """Loads the bot's maintenance mode flag and notice message."""
+     load = load_json_for_update if for_update else load_json_file
+     data = load(MAINTENANCE_FILE, {})
++    if for_update and not (
++        isinstance(data.get("enabled", False), bool) and isinstance(data.get("reason", ""), str)
++    ):
++        raise ValueError(
++            f"{MAINTENANCE_FILE} is damaged, correct it: enabled must be true or false, reason a text"
++        )
+     if isinstance(data, dict):
+         return {
+             "enabled": bool(data.get("enabled", False)),
+@@ -136,6 +142,13 @@ def load_ignored_channels(for_update: bool = False) -> set[int]:
+     """Loads the set of channel IDs where auto-embedding is disabled."""
+     load = load_json_for_update if for_update else load_json_file
+     data = load(IGNORED_CHANNELS_FILE, [])
++    if for_update:
++        # Below, "typo" would be dropped, and true or 222.5 would become channel 1 or 222.
++        wrong = [cid for cid in data if not str(cid).isdecimal()]
++        if wrong:
++            raise ValueError(
++                f"{IGNORED_CHANNELS_FILE} is damaged, correct these channel IDs: {wrong}"
++            )
+     if isinstance(data, list):
+         result: set[int] = set()
+         for cid in data:
+diff --git a/tests/test_atomic_config.py b/tests/test_atomic_config.py
+index 783fff9..c5cb154 100644
+--- a/tests/test_atomic_config.py
++++ b/tests/test_atomic_config.py
+@@ -2,6 +2,7 @@
+ 
+ import errno
+ import io
++import json
+ import os
+ import tempfile
+ import unittest
+@@ -254,6 +255,39 @@ class TestSettingsCommands(SettingsFiles, unittest.IsolatedAsyncioTestCase):
+                 with self.subTest(command, content=content):
+                     await self.assert_rejected(command)
+ 
++    async def test_change_is_rejected_if_an_entry_is_damaged(self):
++        # None of these may be dropped, or turned into a channel ID or into true.
++        for command, file, contents in (
++            (
++                "ignore",
++                state.IGNORED_CHANNELS_FILE,
++                ([111, "typo", 222], [111, 222.5, True, None], [True], [None], [222.0], ["1.5"]),
++            ),
++            (
++                "maintenance",
++                state.MAINTENANCE_FILE,
++                ({"enabled": "false", "reason": 3}, {"enabled": 1}, {"enabled": None}, {"reason": 3}),
++            ),
++        ):
++            for content in contents:
++                file.write_text(json.dumps(content), encoding="utf-8")
++                for prefix in "!/":
++                    with self.subTest(prefix + command, content=content):
++                        await self.assert_rejected(prefix + command)
++
++    async def test_numbers_as_text_and_missing_fields_are_still_accepted(self):
++        for prefix in "!/":
++            with self.subTest(prefix):
++                state.IGNORED_CHANNELS_FILE.write_text('["111", 222]', encoding="utf-8")
++                await self.run_command(f"{prefix}ignore")
++                self.assertEqual(
++                    json.loads(state.IGNORED_CHANNELS_FILE.read_bytes()), [111, 222, 333]
++                )
++                for content, enabled in (("{}", True), ('{"enabled": true}', False)):
++                    state.MAINTENANCE_FILE.write_text(content, encoding="utf-8")
++                    await self.run_command(f"{prefix}maintenance")
++                    self.assertIs(json.loads(state.MAINTENANCE_FILE.read_bytes())["enabled"], enabled)
++
+     async def test_change_is_rejected_if_it_cannot_be_saved(self):
+         def replace(source, target):
+             raise PermissionError(errno.EACCES, "Access is denied", str(source), None, str(target))

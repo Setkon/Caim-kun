@@ -72,6 +72,10 @@ class TestGalleryUploads(unittest.IsolatedAsyncioTestCase):
                 file.close()
             return SimpleNamespace(id=7001, channel=message.channel)
 
+        async def look_up(host, *args, **kwargs):
+            self.assertEqual(host, "catbox.moe")
+            return [(None, None, None, "", ("1.1.1.1", 0))]
+
         message = MagicMock(spec=discord.Message)
         message.id = 5001
         message.guild = None
@@ -84,6 +88,8 @@ class TestGalleryUploads(unittest.IsolatedAsyncioTestCase):
             patch("cogs.media.asyncio.create_subprocess_exec", gallery_dl),
             patch("cogs.media.GALLERY_OPTIMIZE_THRESHOLD", 0),
             patch("cogs.media.GALLERY_TARGET_FILE_BYTES", TARGET_BYTES),
+            # The bot's address check still runs, but without a network
+            patch.object(asyncio.get_running_loop(), "getaddrinfo", look_up),
         ):
             status = await self.cog.handle_url(message, "https://catbox.moe/c/abc123", False)
         self.assertEqual(status, "ok")
@@ -156,22 +162,32 @@ class TestConversions(unittest.IsolatedAsyncioTestCase):
 
     async def test_conversions_at_the_same_moment_get_separate_files(self):
         both_ready = threading.Barrier(2)
-        real_save = Image.Image.save
+        real_save, real_touch = Image.Image.save, Path.touch
 
         def save(*args, **kwargs):
             both_ready.wait(10)  # both have picked their output file by now
             return real_save(*args, **kwargs)
 
-        for name, color in (("Art.png", RED), ("art.jpg", GREEN)):
-            (self.folder / name).write_bytes(picture(name, color))
-        with patch.object(Image.Image, "save", save):
-            outputs = await asyncio.gather(
-                *(
-                    asyncio.to_thread(optimize_image, self.folder / name, 10**6, TARGET_BYTES)
-                    for name in ("Art.png", "art.jpg")
+        def touch(path, *args, **kwargs):
+            if not path.stem.endswith("_2"):
+                both_ready.wait(10)  # both have seen that the name is free
+            return real_touch(path, *args, **kwargs)
+
+        # The first two names clash on every disk, the others only if it ignores case
+        for folder, names in (("same", ("art.png", "art.jpg")), ("other", ("Art.png", "art.jpg"))):
+            paths = [self.folder / folder / name for name in names]
+            paths[0].parent.mkdir()
+            for path, color in zip(paths, (RED, GREEN)):
+                path.write_bytes(picture(path.name, color))
+            with (
+                self.subTest(names),
+                patch.object(Image.Image, "save", save),
+                patch.object(Path, "touch", touch),
+            ):
+                outputs = await asyncio.gather(
+                    *(asyncio.to_thread(optimize_image, path, 10**6, TARGET_BYTES) for path in paths)
                 )
-            )
-        self.assertEqual([color_of(path.read_bytes()) for path in outputs], [RED, GREEN])
+                self.assertEqual([color_of(path.read_bytes()) for path in outputs], [RED, GREEN])
 
     async def test_a_failed_conversion_leaves_only_the_gallery_files(self):
         files = {
@@ -185,12 +201,23 @@ class TestConversions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output, self.folder / "art.png")
         self.assertEqual({p.name: p.read_bytes() for p in self.folder.iterdir()}, files)
 
+    async def test_a_disk_error_ends_the_conversion(self):
+        source = self.folder / "art.png"
+        source.write_bytes(picture("art.png", RED))
+        errors = [OSError("disk full"), AssertionError("tried the next name")]
+        with (
+            patch.object(Path, "touch", side_effect=errors),
+            self.assertLogs("caim.transcode", "WARNING"),
+        ):
+            self.assertEqual(optimize_image(source, 10**6, TARGET_BYTES), source)
+
     async def test_very_tall_pictures_get_separate_files(self):
         (self.folder / "art_opt.jpg").write_bytes(b"another picture")
         Image.new("RGB", (1, 16384), RED).save(self.folder / "art.png")
         output = optimize_image(self.folder / "art.png", 10**6, 1)
         with Image.open(output) as image:
             self.assertEqual((image.format, image.size), ("JPEG", (1, 16384)))
+        self.assertEqual(output.name, "art_opt_2.jpg")
         self.assertEqual((self.folder / "art_opt.jpg").read_bytes(), b"another picture")
 
     async def compress(self, *names: str, failing_pass: str | None = None) -> list[Path | None]:
@@ -218,10 +245,12 @@ class TestConversions(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_videos_with_the_same_stem_get_separate_files(self):
-        (self.folder / "Clip.mp4").write_bytes(b"1" * 100)
-        (self.folder / "clip.mov").write_bytes(b"2" * 100)
-        outputs = await self.compress("Clip.mp4", "clip.mov")
-        self.assertEqual([path.read_bytes() for path in outputs], [b"1" * 50, b"2" * 50])
+        for first in ("clip.mp4", "Clip.mp4"):  # the second clashes only if case is ignored
+            with self.subTest(first):
+                (self.folder / first).write_bytes(b"1" * 100)
+                (self.folder / "clip.mov").write_bytes(b"2" * 100)
+                outputs = await self.compress(first, "clip.mov")
+                self.assertEqual([path.read_bytes() for path in outputs], [b"1" * 50, b"2" * 50])
 
     async def test_a_failed_encode_leaves_only_the_gallery_files(self):
         (self.folder / "clip.mov").write_bytes(b"1" * 100)

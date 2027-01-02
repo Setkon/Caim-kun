@@ -1231,7 +1231,7 @@ class TestMediaCogAndBotIntegration(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "cogs.admin.load_guild_settings",
-                side_effect=lambda: load_guild_settings(settings_file),
+                side_effect=lambda **kw: load_guild_settings(settings_file, **kw),
             ),
             patch(
                 "cogs.admin.set_guild_caption_position",
@@ -1294,7 +1294,7 @@ class TestMediaCogAndBotIntegration(unittest.IsolatedAsyncioTestCase):
         with (
             patch(
                 "cogs.admin.load_guild_settings",
-                side_effect=lambda: load_guild_settings(settings_file),
+                side_effect=lambda **kw: load_guild_settings(settings_file, **kw),
             ),
             patch(
                 "cogs.admin.set_guild_autoembed_policy",
